@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.jliam2003-create.hotspot",
+  "name": "Wi-Fi Hotspot",
+  "version": "1.0.0",
+  "author": "jliam2003-create",
+  "description": "Create and manage a Wi-Fi hotspot (including simultaneous Wi-Fi + Hotspot via AP+STA) with live QR code and client count",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Wi-Fi Hotspot",
+    "description": "Toggle a Wi-Fi hotspot over Wi-Fi (AP+STA) or Ethernet with QR sharing",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
