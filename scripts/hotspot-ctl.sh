@@ -14,8 +14,29 @@ AP_GATEWAY="10.42.0.1"
 AP_SUBNET="10.42.0.0/24"
 RUN_DIR="/run/omarchy-hotspot"
 NM_UNMANAGED_CONF="/run/NetworkManager/conf.d/99-omarchy-hotspot.conf"
+ROOT_HELPER="/usr/local/libexec/omarchy-hotspot-helper"
+BUNDLED_HELPER="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/hotspot-root-helper.sh"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy"
 CONFIG_FILE="$CONFIG_DIR/hotspot.json"
+
+verify_root_helper() {
+  [[ ! -L "$ROOT_HELPER" && -f "$ROOT_HELPER" && -x "$ROOT_HELPER" ]] || return 1
+  local owner_mode
+  owner_mode="$(stat -c '%u:%g:%a' "$ROOT_HELPER" 2>/dev/null || true)"
+  [[ "$owner_mode" == "0:0:755" || "$owner_mode" == "0:0:750" || "$owner_mode" == "0:0:700" ]] || return 1
+  [[ -r "$BUNDLED_HELPER" ]] || return 1
+  local installed_sha bundled_sha
+  installed_sha="$(sha256sum "$ROOT_HELPER" 2>/dev/null | awk '{print $1}')"
+  bundled_sha="$(sha256sum "$BUNDLED_HELPER" 2>/dev/null | awk '{print $1}')"
+  [[ -n "$installed_sha" && "$installed_sha" == "$bundled_sha" ]]
+}
+
+require_root_helper() {
+  if ! verify_root_helper; then
+    echo "Privileged helper missing or outdated. Install it once with: sudo install -D -o root -g root -m 0755 \"$BUNDLED_HELPER\" \"$ROOT_HELPER\"" >&2
+    return 1
+  fi
+}
 
 json_escape() {
   local s="${1:-}"
@@ -267,7 +288,7 @@ list_blocked_devices_json() {
 }
 
 cmd_status() {
-  local wifi_if wifi_ssid wifi_chan concurrent has_dnsmasq has_qrencode
+  local wifi_if wifi_ssid wifi_chan concurrent has_dnsmasq has_qrencode has_root_helper
   wifi_if="$(find_wifi_iface || true)"
   wifi_ssid=""
   wifi_chan=""
@@ -280,6 +301,7 @@ cmd_status() {
   if supports_ap_sta; then concurrent="true"; else concurrent="false"; fi
   if command -v dnsmasq >/dev/null 2>&1; then has_dnsmasq="true"; else has_dnsmasq="false"; fi
   if command -v qrencode >/dev/null 2>&1; then has_qrencode="true"; else has_qrencode="false"; fi
+  if verify_root_helper; then has_root_helper="true"; else has_root_helper="false"; fi
 
   local active ap_iface ap_ssid ap_ip ap_chan active_mode clients devices_json blocked_json
   IFS='|' read -r active ap_iface ap_ssid ap_ip ap_chan active_mode <<< "$(active_ap_info)"
@@ -315,7 +337,7 @@ cmd_status() {
     [[ -z "$active_pass" ]] && active_pass="$saved_pass"
   fi
 
-  printf '{"active":%s,"mode":"%s","wifiIface":"%s","wifiSsid":"%s","wifiChannel":"%s","apIface":"%s","apSsid":"%s","apPassword":"%s","apIp":"%s","apChannel":"%s","clients":%s,"connectedDevices":%s,"blockedDevices":%s,"supportsConcurrent":%s,"hasDnsmasq":%s,"hasQrencode":%s,"savedSsid":"%s","savedPassword":"%s","savedMode":"%s"}\n' \
+  printf '{"active":%s,"mode":"%s","wifiIface":"%s","wifiSsid":"%s","wifiChannel":"%s","apIface":"%s","apSsid":"%s","apPassword":"%s","apIp":"%s","apChannel":"%s","clients":%s,"connectedDevices":%s,"blockedDevices":%s,"supportsConcurrent":%s,"hasDnsmasq":%s,"hasQrencode":%s,"hasRootHelper":%s,"savedSsid":"%s","savedPassword":"%s","savedMode":"%s"}\n' \
     "$active" \
     "$(json_escape "$active_mode")" \
     "$(json_escape "$wifi_if")" \
@@ -332,6 +354,7 @@ cmd_status() {
     "$concurrent" \
     "$has_dnsmasq" \
     "$has_qrencode" \
+    "$has_root_helper" \
     "$(json_escape "$saved_ssid")" \
     "$(json_escape "$saved_pass")" \
     "$(json_escape "$saved_mode")"
@@ -347,205 +370,20 @@ start_ap_sta_privileged() {
   validate_iface_name "$wifi_if" || { echo "Invalid interface name" >&2; return 1; }
   [[ -z "$ap_mac" ]] || validate_mac "$ap_mac" || { echo "Invalid AP MAC address" >&2; return 1; }
   [[ "$freq" =~ ^[0-9]{4,5}$ ]] || { echo "Invalid frequency" >&2; return 1; }
+  require_root_helper || return 1
 
-  local caller_gid script_self
+  local caller_gid
   caller_gid="$(id -g)"
-  script_self="$(readlink -f -- "${BASH_SOURCE[0]}")"
 
-  # Pass SSID and passphrase over stdin (using the bash printf builtin) so
-  # credentials never appear in pkexec or child process arguments.
+  # Pass SSID and passphrase over stdin (using the bash printf builtin) to the
+  # root-owned, SHA-256 verified helper at /usr/local/libexec/omarchy-hotspot-helper.
   printf '%s\n%s\n' "$ssid" "$pass" \
-    | pkexec bash "$script_self" _root-start "$wifi_if" "$ap_mac" "$freq" "$caller_gid"
-}
-
-cmd_root_start() {
-  if [[ "$EUID" -ne 0 ]]; then
-    echo "Privileged hotspot start requires root." >&2
-    exit 1
-  fi
-
-  local WIFI_IF="${1:-}"
-  local AP_MAC="${2:-}"
-  local FREQ="${3:-}"
-  local CALLER_GID="${4:-}"
-  local AP_IF="$AP_IFACE"
-  local AP_GW="$AP_GATEWAY"
-  local AP_NET="$AP_SUBNET"
-  local RDIR="$RUN_DIR"
-  local NM_CONF="$NM_UNMANAGED_CONF"
-
-  validate_iface_name "$WIFI_IF" || { echo "Invalid interface name" >&2; exit 1; }
-  [[ -z "$AP_MAC" ]] || validate_mac "$AP_MAC" || { echo "Invalid AP MAC address" >&2; exit 1; }
-  [[ "$FREQ" =~ ^[0-9]{4,5}$ ]] || { echo "Invalid frequency" >&2; exit 1; }
-  [[ "$CALLER_GID" =~ ^[0-9]+$ ]] || { echo "Invalid group id" >&2; exit 1; }
-
-  local SSID="" PASS=""
-  IFS= read -r SSID || true
-  IFS= read -r PASS || true
-  SSID="${SSID%$'\r'}"
-  PASS="${PASS%$'\r'}"
-  if [[ ${#SSID} -lt 1 || ${#SSID} -gt 32 || ${#PASS} -lt 8 || ${#PASS} -gt 63 ]]; then
-    echo "Invalid SSID or passphrase on stdin." >&2
-    exit 1
-  fi
-
-  # 1. Stop any leftover hotspot daemons and stale virtual interface.
-  for pf in "$RDIR/wpa.pid" "$RDIR/dnsmasq.pid"; do
-    if [[ -r "$pf" ]]; then
-      kill "$(cat "$pf" 2>/dev/null || true)" 2>/dev/null || true
-    fi
-  done
-  rm -rf "$RDIR"
-  mkdir -p "$RDIR"
-  chmod 755 "$RDIR"
-
-  # 2. Tell NetworkManager to leave ap0 unmanaged BEFORE creating it so NM
-  #    never switches ap0 into managed mode (which violates #{ managed } <= 1).
-  mkdir -p "$(dirname "$NM_CONF")"
-  printf '[keyfile]\nunmanaged-devices=interface-name:%s\n' "$AP_IF" > "$NM_CONF"
-  nmcli general reload conf >/dev/null 2>&1 || true
-
-  if ip link show dev "$AP_IF" >/dev/null 2>&1; then
-    iw dev "$AP_IF" del 2>/dev/null || true
-  fi
-
-  rfkill unblock wifi 2>/dev/null || true
-
-  # 3. Create virtual AP interface with distinct locally-administered MAC.
-  iw dev "$WIFI_IF" interface add "$AP_IF" type __ap
-  if [[ -n "$AP_MAC" ]]; then
-    ip link set dev "$AP_IF" address "$AP_MAC" 2>/dev/null || true
-  fi
-  ip addr flush dev "$AP_IF" 2>/dev/null || true
-  ip addr add "${AP_GW}/24" dev "$AP_IF"
-  ip link set dev "$AP_IF" up
-
-  # 4. Write wpa_supplicant AP config (WPA2-PSK, mode=2) on the exact same channel.
-  local WPA_CONF="$RDIR/wpa_ap.conf"
-  local ESC_SSID ESC_PASS
-  umask 077
-  ESC_SSID="${SSID//\\/\\\\}"
-  ESC_SSID="${ESC_SSID//\"/\\\"}"
-  ESC_PASS="${PASS//\\/\\\\}"
-  ESC_PASS="${ESC_PASS//\"/\\\"}"
-  {
-    printf 'ctrl_interface=DIR=%s/wpa_ctrl GROUP=%s\n' "$RDIR" "$CALLER_GID"
-    printf 'ap_scan=2\n'
-    printf 'network={\n'
-    printf '    mode=2\n'
-    printf '    proto=RSN\n'
-    printf '    key_mgmt=WPA-PSK\n'
-    printf '    pairwise=CCMP\n'
-    printf '    group=CCMP\n'
-    printf '    frequency=%s\n' "$FREQ"
-    printf '    ssid="%s"\n' "$ESC_SSID"
-    printf '    psk="%s"\n' "$ESC_PASS"
-    printf '}\n'
-  } > "$WPA_CONF"
-  umask 022
-
-  # 5. Start wpa_supplicant in AP mode and verify AP-ENABLED.
-  wpa_supplicant -B -i "$AP_IF" -D nl80211 -c "$WPA_CONF" -P "$RDIR/wpa.pid" -f "$RDIR/wpa.log"
-  local AP_OK=0
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
-    if grep -q "AP-ENABLED" "$RDIR/wpa.log" 2>/dev/null; then
-      AP_OK=1
-      break
-    fi
-    if [[ -r "$RDIR/wpa.pid" ]] && ! kill -0 "$(cat "$RDIR/wpa.pid")" 2>/dev/null; then
-      break
-    fi
-    sleep 0.25
-  done
-
-  if [[ "$AP_OK" -ne 1 ]]; then
-    local ERR_MSG
-    ERR_MSG="$(grep -E "failed|Could not|not allowed|REJECT|ERROR|unavailable" "$RDIR/wpa.log" 2>/dev/null | tail -n 3 || true)"
-    if [[ -r "$RDIR/wpa.pid" ]]; then
-      kill "$(cat "$RDIR/wpa.pid" 2>/dev/null || true)" 2>/dev/null || true
-    fi
-    iw dev "$AP_IF" del 2>/dev/null || true
-    rm -rf "$RDIR"
-    rm -f "$NM_CONF"
-    nmcli general reload conf >/dev/null 2>&1 || true
-    if [[ -n "$ERR_MSG" ]]; then
-      printf '%s\n' "$ERR_MSG" >&2
-    else
-      echo "wpa_supplicant failed to enable AP mode on $AP_IF (frequency $FREQ MHz)." >&2
-    fi
-    exit 1
-  fi
-
-  # 6. Start dnsmasq bound strictly to ap0 for DHCP + DNS.
-  touch "$RDIR/dnsmasq.leases"
-  chmod 644 "$RDIR/dnsmasq.leases"
-  dnsmasq \
-    --conf-file=/dev/null \
-    --bind-interfaces \
-    --interface="$AP_IF" \
-    --except-interface=lo \
-    --listen-address="$AP_GW" \
-    --dhcp-range=10.42.0.10,10.42.0.250,255.255.255.0,12h \
-    --dhcp-option=option:router,"$AP_GW" \
-    --dhcp-leasefile="$RDIR/dnsmasq.leases" \
-    --pid-file="$RDIR/dnsmasq.pid"
-
-  # 7. Enable IPv4 forwarding + NAT + UFW rules so clients reach the internet.
-  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-  iptables -t nat -C POSTROUTING -s "$AP_NET" -o "$WIFI_IF" -j MASQUERADE 2>/dev/null \
-    || iptables -t nat -A POSTROUTING -s "$AP_NET" -o "$WIFI_IF" -j MASQUERADE
-  iptables -C FORWARD -i "$AP_IF" -o "$WIFI_IF" -j ACCEPT 2>/dev/null \
-    || iptables -I FORWARD 1 -i "$AP_IF" -o "$WIFI_IF" -j ACCEPT
-  iptables -C FORWARD -i "$WIFI_IF" -o "$AP_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
-    || iptables -I FORWARD 1 -i "$WIFI_IF" -o "$AP_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    ufw allow in on "$AP_IF" to any port 67 proto udp comment "omarchy-hotspot" >/dev/null 2>&1 || true
-    ufw allow in on "$AP_IF" to any port 53 comment "omarchy-hotspot" >/dev/null 2>&1 || true
-    ufw route allow in on "$AP_IF" out on "$WIFI_IF" comment "omarchy-hotspot" >/dev/null 2>&1 || true
-  fi
-
-  # Record non-secret metadata for status queries.
-  printf '{"ssid":"%s","wifiIface":"%s","apIface":"%s","freq":"%s"}\n' \
-    "$(json_escape "$SSID")" "$(json_escape "$WIFI_IF")" "$(json_escape "$AP_IF")" "$(json_escape "$FREQ")" > "$RDIR/state.json"
-  chmod 644 "$RDIR/state.json"
+    | pkexec "$ROOT_HELPER" start-ap "$wifi_if" "$ap_mac" "$freq" "$caller_gid"
 }
 
 stop_ap_sta_privileged() {
-  pkexec bash -s -- "$AP_IFACE" "$AP_SUBNET" "$RUN_DIR" "$NM_UNMANAGED_CONF" <<'ROOTSCRIPT'
-set -euo pipefail
-AP_IF="$1"
-AP_NET="$2"
-RDIR="$3"
-NM_CONF="$4"
-
-WIFI_IF=""
-if [[ -r "$RDIR/state.json" ]] && command -v jq >/dev/null 2>&1; then
-  WIFI_IF="$(jq -r '.wifiIface // empty' "$RDIR/state.json" 2>/dev/null || true)"
-fi
-
-for pf in "$RDIR/dnsmasq.pid" "$RDIR/wpa.pid"; do
-  if [[ -r "$pf" ]]; then
-    kill "$(cat "$pf" 2>/dev/null || true)" 2>/dev/null || true
-  fi
-done
-sleep 0.2
-
-if [[ -n "$WIFI_IF" ]]; then
-  iptables -t nat -D POSTROUTING -s "$AP_NET" -o "$WIFI_IF" -j MASQUERADE 2>/dev/null || true
-  iptables -D FORWARD -i "$AP_IF" -o "$WIFI_IF" -j ACCEPT 2>/dev/null || true
-  iptables -D FORWARD -i "$WIFI_IF" -o "$AP_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
-fi
-
-if ip link show dev "$AP_IF" >/dev/null 2>&1; then
-  ip link set dev "$AP_IF" down 2>/dev/null || true
-  iw dev "$AP_IF" del 2>/dev/null || true
-fi
-
-rm -rf "$RDIR"
-rm -f "$NM_CONF"
-nmcli general reload conf >/dev/null 2>&1 || true
-ROOTSCRIPT
+  require_root_helper || return 1
+  pkexec "$ROOT_HELPER" stop-ap
 }
 
 ensure_ufw_direct_if_needed() {
@@ -553,14 +391,9 @@ ensure_ufw_direct_if_needed() {
   validate_iface_name "$ap_if" || return 0
   if command -v ufw >/dev/null 2>&1 && systemctl is-active --quiet ufw 2>/dev/null; then
     if ! grep -q "omarchy-hotspot" /etc/ufw/user.rules 2>/dev/null; then
-      pkexec bash -s -- "$ap_if" <<'ROOTSCRIPT'
-set -euo pipefail
-AP_IF="$1"
-sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-ufw allow in on "$AP_IF" to any port 67 proto udp comment "omarchy-hotspot" >/dev/null 2>&1 || true
-ufw allow in on "$AP_IF" to any port 53 comment "omarchy-hotspot" >/dev/null 2>&1 || true
-ufw route allow in on "$AP_IF" comment "omarchy-hotspot" >/dev/null 2>&1 || true
-ROOTSCRIPT
+      if verify_root_helper; then
+        pkexec "$ROOT_HELPER" ensure-ufw "$ap_if"
+      fi
     fi
   fi
 }
@@ -741,7 +574,8 @@ cmd_disconnect() {
     wpa_cli -p "$RUN_DIR/wpa_ctrl" -i "$AP_IFACE" disassociate "$mac" >/dev/null 2>&1 || true
   else
     validate_iface_name "$ap_iface" || { echo "Invalid AP interface." >&2; exit 1; }
-    pkexec iw dev "$ap_iface" station del "$mac"
+    require_root_helper || exit 1
+    pkexec "$ROOT_HELPER" kick-station "$ap_iface" "$mac"
   fi
 
   sleep 0.25
@@ -771,6 +605,5 @@ case "${1:-status}" in
   unblock)     shift; cmd_unblock "$@" ;;
   save)        shift; cmd_save "$@" ;;
   qr)          cmd_qr ;;
-  _root-start) shift; cmd_root_start "$@" ;;
   *)           echo "Usage: hotspot-ctl.sh {status|start|stop|disconnect|unblock|save|qr}" >&2; exit 2 ;;
 esac

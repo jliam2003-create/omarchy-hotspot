@@ -33,11 +33,13 @@ BarWidget {
   property bool supportsConcurrent: false
   property bool hasDnsmasq: true
   property bool hasQrencode: true
+  property bool hasRootHelper: true
   property string savedSsid: "Omarchy-Hotspot"
   property string savedPassword: ""
   property bool passwordVisible: false
   property bool copiedPassword: false
   property bool copiedInstall: false
+  property bool copiedHelperInstall: false
   property string errorText: ""
   property var qrRows: []
   property int qrSize: 0
@@ -45,6 +47,12 @@ BarWidget {
   readonly property string scriptPath: {
     var u = String(Qt.resolvedUrl("scripts/hotspot-ctl.sh"))
     return u.indexOf("file://") === 0 ? decodeURIComponent(u.slice(7)) : u
+  }
+
+  readonly property string helperInstallCommand: {
+    var u = String(Qt.resolvedUrl("scripts/hotspot-root-helper.sh"))
+    var p = u.indexOf("file://") === 0 ? decodeURIComponent(u.slice(7)) : u
+    return "sudo install -D -o root -g root -m 0755 '" + p.replace(/'/g, "'\\''") + "' /usr/local/libexec/omarchy-hotspot-helper"
   }
 
   readonly property string effectivePassword: {
@@ -100,6 +108,7 @@ BarWidget {
     root.supportsConcurrent = !!data.supportsConcurrent
     root.hasDnsmasq = !!data.hasDnsmasq
     root.hasQrencode = !!data.hasQrencode
+    root.hasRootHelper = data.hasRootHelper !== undefined ? !!data.hasRootHelper : true
 
     if (data.savedSsid && !ssidField.activeFocus) {
       root.savedSsid = String(data.savedSsid)
@@ -181,6 +190,10 @@ BarWidget {
       root.errorText = strings.t("warn.noDnsmasq")
       return
     }
+    if (root.selectedMode === "wifi-share" && !root.hasRootHelper) {
+      root.errorText = strings.t("warn.noRootHelper")
+      return
+    }
 
     root.savedSsid = ssid
     root.savedPassword = pass
@@ -239,6 +252,9 @@ BarWidget {
       copiedResetTimer.restart()
     } else if (whichFlag === "install") {
       root.copiedInstall = true
+      copiedResetTimer.restart()
+    } else if (whichFlag === "helperInstall") {
+      root.copiedHelperInstall = true
       copiedResetTimer.restart()
     }
   }
@@ -300,6 +316,7 @@ BarWidget {
     onTriggered: {
       root.copiedPassword = false
       root.copiedInstall = false
+      root.copiedHelperInstall = false
     }
   }
 
@@ -528,6 +545,44 @@ BarWidget {
             foreground: Commons.Color.popups.text
             accent: Commons.Color.accent
             onClicked: root.copyToClipboard("omarchy-pkg-add dnsmasq", "install")
+          }
+        }
+      }
+
+      // Missing/outdated root helper banner (Share Wi-Fi AP+STA mode)
+      BorderSurface {
+        visible: root.hasDnsmasq && !root.hotspotActive && root.selectedMode === "wifi-share" && !root.hasRootHelper
+        width: parent.width
+        implicitHeight: helperWarnCol.implicitHeight + Style.space(16)
+        radius: Style.cornerRadius
+        color: Qt.alpha(Commons.Color.accent, 0.12)
+        borderSpec: Border.controlSpec("normal", Commons.Color.accent, Commons.Color.accent)
+
+        Column {
+          id: helperWarnCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(8)
+          spacing: Style.space(6)
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+            text: strings.t("warn.noRootHelper")
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Button {
+            text: root.copiedHelperInstall ? strings.t("action.copied") : strings.t("action.copyInstall")
+            iconText: "\u{F018F}"
+            bordered: true
+            foreground: Commons.Color.popups.text
+            accent: Commons.Color.accent
+            onClicked: root.copyToClipboard(root.helperInstallCommand, "helperInstall")
           }
         }
       }

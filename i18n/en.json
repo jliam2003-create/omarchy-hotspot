@@ -35,6 +35,7 @@
   "info.noUsers": "No users connected yet",
   "info.unknownDevice": "Unknown device",
   "warn.noDnsmasq": "dnsmasq is required for NetworkManager hotspot DHCP/DNS. Install with: omarchy-pkg-add dnsmasq",
+  "warn.noRootHelper": "Share Wi-Fi (AP+STA) requires installing the root-owned helper once to /usr/local/libexec/omarchy-hotspot-helper.",
   "warn.noWifi": "No Wi-Fi adapter detected",
   "error.ssidRequired": "Enter a network name (1–32 characters)",
   "error.passwordLength": "Password must be 8–63 characters",

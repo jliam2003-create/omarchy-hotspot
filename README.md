@@ -22,7 +22,7 @@ An Omarchy shell bar widget for creating and managing a Wi-Fi hotspot — includ
   ```
 - `iw` and `iproute2` (pre-installed on Omarchy)
 - `qrencode` (optional, for the Wi-Fi QR code; pre-installed on Omarchy)
-- `polkit` (`pkexec`) — prompted once when creating/removing the virtual `ap0` interface or adding UFW DHCP/DNS/routing rules.
+- `polkit` (`pkexec`) — invokes the root-owned, SHA-256 verified helper installed at `/usr/local/libexec/omarchy-hotspot-helper` for Share Wi-Fi (AP+STA), UFW rules, and Direct AP station disconnects.
 
 ## Installation
 
@@ -31,11 +31,21 @@ omarchy plugin add https://github.com/jliam2003-create/omarchy-hotspot --enable
 omarchy bar put io.github.jliam2003-create.hotspot --section right
 ```
 
+Install the narrowly scoped privileged helper once (required for **Share Wi-Fi (AP+STA)** mode and UFW rules):
+
+```bash
+sudo install -D -o root -g root -m 0755 \
+  ~/.config/omarchy/plugins/io.github.jliam2003-create.hotspot/scripts/hotspot-root-helper.sh \
+  /usr/local/libexec/omarchy-hotspot-helper
+```
+
+Before invoking `pkexec /usr/local/libexec/omarchy-hotspot-helper`, the widget verifies that the helper is a root-owned (`0:0`), non-symlink executable whose SHA-256 matches the bundled `scripts/hotspot-root-helper.sh`.
+
 ## Usage
 
 - **Left-click** the bar icon (`󰯡` / `󰀂`) to open the hotspot card (configure SSID/password, switch mode, view password/QR code, and see connected users).
 - **Right-click** the bar icon to quickly start or stop the hotspot.
-- Credentials are saved with `0600` permissions in `~/.config/omarchy/hotspot.json`.
+- Credentials are saved with `0600` permissions in `~/.config/omarchy/hotspot.json`, passphrases are sent exclusively over `stdin` (never in process arguments), and the password display defaults to hidden.
 
 > **Note for Intel (`iwlwifi`) adapters:** Simultaneous Wi-Fi + Hotspot (`AP+STA`) requires matching the upstream Wi-Fi channel and typically works on **2.4 GHz** networks (channels 1–11), as Intel firmware restricts AP beacons on 5 GHz.
 
@@ -44,6 +54,7 @@ omarchy bar put io.github.jliam2003-create.hotspot --section right
 ```bash
 omarchy bar remove io.github.jliam2003-create.hotspot
 omarchy plugin remove io.github.jliam2003-create.hotspot
+sudo rm -f /usr/local/libexec/omarchy-hotspot-helper
 rm -f ~/.config/omarchy/hotspot.json
 ```
 
