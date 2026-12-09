@@ -1,5 +1,7 @@
 # Wi-Fi Hotspot (`io.github.jliam2003-create.hotspot`)
 
+![Wi-Fi Hotspot preview](preview.jpg)
+
 An Omarchy shell bar widget for creating and managing a Wi-Fi hotspot — including **simultaneous Wi-Fi + Hotspot (AP+STA)** over a single Wi-Fi adapter via a virtual `ap0` interface, plus direct AP mode.
 
 ## Features

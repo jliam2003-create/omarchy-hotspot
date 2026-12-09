@@ -35,7 +35,7 @@ BarWidget {
   property bool hasQrencode: true
   property string savedSsid: "Omarchy-Hotspot"
   property string savedPassword: ""
-  property bool passwordVisible: true
+  property bool passwordVisible: false
   property bool copiedPassword: false
   property bool copiedInstall: false
   property string errorText: ""
@@ -59,6 +59,10 @@ BarWidget {
   // whose internal Text format the plugin cannot force to PlainText.
   function plainTextSafe(value) {
     return String(value || "").replace(/[<>]/g, "").trim()
+  }
+
+  onPopupOpenChanged: {
+    if (!popupOpen) root.passwordVisible = false
   }
 
   function close() {
@@ -137,7 +141,9 @@ BarWidget {
     var ssid = root.effectiveSsid
     var pass = root.effectivePassword
     if (ssid === "" || qrProc.running) return
-    qrProc.command = [root.scriptPath, "qr", ssid, pass]
+    qrProc.payload = ssid + "\n" + pass + "\n"
+    qrProc.stdinEnabled = true
+    qrProc.command = [root.scriptPath, "qr"]
     qrProc.running = true
   }
 
@@ -163,11 +169,11 @@ BarWidget {
     var ssid = (ssidField.text !== "" ? ssidField.text : root.savedSsid).trim()
     var pass = (passwordField.text !== "" ? passwordField.text : root.savedPassword)
 
-    if (ssid.length < 1 || ssid.length > 32) {
+    if (ssid.length < 1 || ssid.length > 32 || /[\r\n]/.test(ssid)) {
       root.errorText = strings.t("error.ssidRequired")
       return
     }
-    if (pass.length < 8 || pass.length > 63) {
+    if (pass.length < 8 || pass.length > 63 || /[\r\n]/.test(pass)) {
       root.errorText = strings.t("error.passwordLength")
       return
     }
@@ -181,7 +187,9 @@ BarWidget {
     root.errorText = ""
     root.busy = true
     actionProc.actionKind = "start"
-    actionProc.command = [root.scriptPath, "start", root.selectedMode, ssid, pass]
+    actionProc.payload = ssid + "\n" + pass + "\n"
+    actionProc.stdinEnabled = true
+    actionProc.command = [root.scriptPath, "start", root.selectedMode]
     actionProc.running = true
   }
 
@@ -190,6 +198,8 @@ BarWidget {
     root.errorText = ""
     root.busy = true
     actionProc.actionKind = "stop"
+    actionProc.payload = ""
+    actionProc.stdinEnabled = false
     actionProc.command = [root.scriptPath, "stop"]
     actionProc.running = true
   }
@@ -220,7 +230,9 @@ BarWidget {
 
   function copyToClipboard(value, whichFlag) {
     if (copyProc.running) copyProc.running = false
-    copyProc.command = ["wl-copy", "--", String(value)]
+    copyProc.payload = String(value)
+    copyProc.stdinEnabled = true
+    copyProc.command = ["wl-copy"]
     copyProc.running = true
     if (whichFlag === "password") {
       root.copiedPassword = true
@@ -303,6 +315,14 @@ BarWidget {
     id: actionProc
     property string actionKind: ""
     property string errBuf: ""
+    property string payload: ""
+    onStarted: {
+      if (stdinEnabled) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyStatusJson(text)
@@ -312,6 +332,7 @@ BarWidget {
       onStreamFinished: actionProc.errBuf = String(text || "").trim()
     }
     onExited: function(exitCode) {
+      actionProc.payload = ""
       root.busy = false
       if (exitCode !== 0) {
         root.errorText = actionProc.errBuf !== ""
@@ -327,9 +348,20 @@ BarWidget {
 
   Process {
     id: qrProc
+    property string payload: ""
+    onStarted: {
+      if (stdinEnabled) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.parseQr(text)
+    }
+    onExited: {
+      qrProc.payload = ""
     }
   }
 
@@ -357,6 +389,17 @@ BarWidget {
 
   Process {
     id: copyProc
+    property string payload: ""
+    onStarted: {
+      if (stdinEnabled) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
+    onExited: {
+      copyProc.payload = ""
+    }
   }
 
   WidgetButton {
